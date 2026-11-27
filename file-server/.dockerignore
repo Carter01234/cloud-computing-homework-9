@@ -1,0 +1,4 @@
+# Only Dockerfile, requirements.txt and file-server.py are needed in the image
+startup.sh
+__pycache__/
+*.pyc

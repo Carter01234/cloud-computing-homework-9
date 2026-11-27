@@ -1,125 +1,95 @@
-# Common Commands 
+# Cloud Computing – Homework 9: The Web Server on GKE
 
+> **Disclaimer:** The code and scripts in this repository (the HW9 changes to the
+> web server, the Dockerfile, and the deploy / demo / teardown scripts) were
+> generated with the help of an AI agent (Claude, by Anthropic).
 
-Running the server locally 
-
-```
-python file-server/file-server.py
-```
-
-Calling my code locally 
-
-```
-curl -i http://localhost:8080/<a-real-file>.html
-
-curl -i http://localhost:8080/does-not-exist.html
-
-curl -i -X POST http://localhost:8080/ \
-    -H "Content-Type: application/json" \
-    -d '{"filename": "399.html"}'
-
-curl -X POST -H "X-country: Iran" -H "Content-Type: application/json" -d '{"filename": "3000.html"}' http://localhost:8080/300.html
-
-curl -i -H "X-country: Iran" http://localhost:8080/300.html
-```
-
-Creating my VM with my service account. 
+Builds on Homework 4. The HW4 web server now runs as a container on **Google
+Kubernetes Engine** behind a LoadBalancer service. The HW4 banned-country
+monitor (`error-logger`) still runs on its own VM and receives forbidden requests
+over Pub/Sub. The provided HTTP client runs on a separate VM.
 
 ```
-gcloud compute instances create my-vm \
-    --zone=us-central1-a \
-    --address=homework4-ip \
-    --service-account=web-server-sa@project-8aeecca0-4f70-4c6b-8e3.iam.gserviceaccount.com \
-    --scopes=cloud-platform \
-    --metadata-from-file=startup-script=file-server/startup.sh,file-server-py=file-server/file-server.py
+ client-vm ──HTTP──▶ LoadBalancer :80 ──▶ file-server pods (x2, GKE) ──▶ Cloud Storage bucket
+ browser / curl ──▶                          │   │
+                                            │   └─ 404 / 501 / 403 ──▶ Cloud Logging
+                                            └─ 403 (banned country) ──▶ Pub/Sub ──▶ error-logger-vm (stdout)
 ```
 
-Calling my server on the VM.
+## What changed from HW4
 
-```
-curl -i http://136.64.134.90:8080/5000.html
+* `file-server/file-server.py`: same logic as HW4. Settings can now come from environment
+  variables (defaults are the HW4 values), HEAD gets a 501 with no body, and the duplicated
+  forbidden-country code in `do_GET` / `do_POST` moved into `reject_forbidden()`.
+* `file-server/Dockerfile`, `requirements.txt`: the container image (python:3.12-slim + the 3 Google libraries).
+* `deploy.sh`: replaces the HW4 VM deploy script (creates everything for HW9, see below).
+* `curl-demo.sh`, `client-vm.sh`, `teardown.sh`, `config.sh`: new.
+* `error-logger/`: unchanged from HW4.
+* `file-server/startup.sh`: the HW4 VM startup script, no longer used.
 
-curl -i -X POST http://136.64.134.90:8080 \
-  -H "Content-Type: application/json" \
-  -d '{"filename": "1164.html"}'
+## Prerequisites (once)
 
-curl -i -X PUT http://136.64.134.90:8080 \
-  -H "Content-Type: application/json" \
-  -d '{"filename": "1164.html"}'
-
-curl -i -X POST http://136.64.134.90:8080 \
-  -H "Content-Type: application/json" \
-  -H "X-country: Syria" \
-  -d '{"filename": "1164.html"}'
-
-./http-client --domain 136.64.134.90 --port 8080 --num_requests 10 -i 9999 --bucket none --webdir none --verbose
-
-http://136.64.134.90:8080/8291.html
+```bash
+gcloud auth login
+gcloud components install kubectl gke-gcloud-auth-plugin
 ```
 
-SSH into my server in google cloud
+The service account `web-server-sa`, the bucket `html-files-for-class` and the Pub/Sub
+topic `forbidden-requests` / subscription `forbidden-requests-logger` come from HW4;
+`deploy.sh` creates the topic and subscription if they are missing and (re)applies the IAM roles.
 
-```
-gcloud compute ssh my-vm --zone=us-central1-a
-```
+## Running
 
-Puts the startup script and the python server into google clouds metadata.
-startup script is called on startup, file server is called by the startup script.
-
-```
-gcloud compute instances add-metadata my-vm \
-    --zone=us-central1-a \
-    --metadata-from-file=startup-script=startup.sh,file-server-py=file-server/file-server.py
-```
-
-
-Resetting my VM when I need to re-run the startup script
-
-```
-gcloud compute instances reset my-vm --zone=us-central1-a
+```bash
+./deploy.sh              # ~10 min the first time: image build, cluster, service, logger VM
+./curl-demo.sh           # 200 / 404 / 501 / 403 with curl + the matching Cloud Logging entries
+./client-vm.sh 300       # run the provided client on a VM with 300 requests
+gcloud compute ssh error-logger-vm --zone=us-central1-a --command='sudo tail -f /var/log/error-logger.log'
+./teardown.sh            # delete the cluster and VMs when done
 ```
 
-Stopping my server when I am done with it since I don't want to spend a lot: 
+## How `deploy.sh` works
 
+1. Enables the APIs and makes sure the Pub/Sub topic/subscription and IAM roles exist.
+2. Starts the `error-logger-vm` in the background (same startup script as HW4).
+3. Builds the image with **Cloud Build** (`gcloud builds submit`) into Artifact Registry
+   (`us-central1-docker.pkg.dev/<project>/hw9-repo/file-server:<timestamp>`). Cloud Build
+   builds for linux/amd64, so the image runs on the GKE nodes even though this Mac is arm64.
+4. Creates a zonal GKE cluster (2 × e2-medium, `us-central1-a`) with **Workload Identity**.
+5. Identity, no YAML files:
+   * `kubectl create serviceaccount file-server-ksa`
+   * `kubectl annotate serviceaccount file-server-ksa iam.gke.io/gcp-service-account=web-server-sa@...`
+   * `gcloud iam service-accounts add-iam-policy-binding web-server-sa@... --role=roles/iam.workloadIdentityUser`
+6. Deployment: `kubectl create deployment` has no service-account flag, so the manifest is
+   generated in memory with `--dry-run=client -o yaml`, **sed** inserts
+   `serviceAccountName: file-server-ksa` above `containers:`, and the result is piped to
+   `kubectl apply -f -`:
+   ```bash
+   kubectl create deployment file-server --image="$IMAGE" --replicas=2 --port=8080 \
+       --dry-run=client -o yaml \
+     | sed -e "/^ *containers:\$/{h;s/containers:/serviceAccountName: file-server-ksa/;G;}" \
+     | kubectl apply -f -
+   ```
+   (`h` saves the line, `s` turns it into the service-account line, `G` appends the saved
+   `containers:` line back. Works with both macOS and GNU sed.)
+7. `kubectl expose deployment file-server --type=LoadBalancer --port=80 --target-port=8080`,
+   then waits for the external IP and checks that the server answers.
+
+## Viewing logs
+
+```bash
+kubectl logs deployment/file-server --tail=50
+gcloud logging read 'resource.type="k8s_container" AND resource.labels.container_name="file-server" AND severity>=WARNING' --limit=20
 ```
-gcloud compute instances stop my-vm --zone=us-central1-a
-```
 
-# Starting up a new VM running my HTTP Client 
+In the console: **Logging → Logs Explorer**, query
+`resource.type="k8s_container" resource.labels.container_name="file-server" severity>=WARNING`.
+404 = WARNING, 501 = ERROR, 403 (banned country) = CRITICAL.
 
-```
-gcloud compute instances create client-vm \
-    --zone=us-central1-a \
-    --machine-type=e2-micro \
-    --image-family=ubuntu-2404-lts-amd64 \
-    --image-project=ubuntu-os-cloud \
-    --no-service-account --no-scopes
+## Running the server locally
 
-gcloud compute scp linux-http-client client-vm:~ --zone=us-central1-a
-gcloud compute ssh client-vm --zone=us-central1-a
-chmod +x linux-http-client
-
-./linux-http-client --domain 10.128.0.4 --port 8080 --num_requests 10 -i 9999 --bucket none --webdir none --verbose
-
-gcloud compute instances delete client-vm --zone=us-central1-a --quiet
-```
-
-
-# Commands for the VM Running my Error Logging 
-
-```
-gcloud compute instances create error-logger-vm \
-    --zone=us-central1-a \
-    --machine-type=e2-micro \
-    --service-account=web-server-sa@project-8aeecca0-4f70-4c6b-8e3.iam.gserviceaccount.com \
-    --scopes=cloud-platform \
-    --metadata-from-file=startup-script=error-logger-startup.sh,error-logger-py=error-logger/error-logger.py
-
-
-gcloud compute instances add-metadata error-logger-vm \
-    --zone=us-central1-a \
-    --metadata-from-file=startup-script=error-logger-startup.sh,error-logger-py=error-logger/error-logger.py
-
-
-gcloud compute instances reset error-logger-vm --zone=us-central1-a
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install -r file-server/requirements.txt
+python file-server/file-server.py   # uses your gcloud application-default credentials
 ```

@@ -1,138 +1,223 @@
-#!/bin/bash
-# Creates the file-server VM and the error-logger VM in parallel, then waits
-# until both have finished their startup scripts and are running their software.
+#!/usr/bin/env bash
+# Creates and starts the Homework 9 deployment:
+#   1. Pub/Sub topic + subscription and IAM roles (idempotent, most already exist from HW4)
+#   2. Builds the web-server container with Cloud Build and pushes it to Artifact Registry
+#   3. Creates a GKE cluster with Workload Identity
+#   4. Creates the Kubernetes service account, deployment and LoadBalancer service with
+#      kubectl/gcloud commands only (no YAML file is written). The deployment's identity is
+#      fixed with sed on the generated manifest instead of a manual editing step.
+#   5. Creates the error-logger VM that runs the banned-country monitor (second app)
 #
-# Usage (from the homework4/ folder):
-#   ./deploy.sh            create both VMs (fails if either already exists)
-#   ./deploy.sh --replace  delete any existing VMs with these names first
+# Usage (from the homework9/ folder):
+#   ./deploy.sh
+# Safe to re-run: existing resources are kept, and a new image is built and rolled out.
 
 set -euo pipefail
-
-# ---------- Configuration ----------
-PROJECT_ID="project-8aeecca0-4f70-4c6b-8e3"
-ZONE="us-central1-a"
-SERVICE_ACCOUNT="web-server-sa@${PROJECT_ID}.iam.gserviceaccount.com"
-
-SERVER_VM="my-vm"
-SERVER_MACHINE_TYPE="e2-micro"
-SERVER_IP_NAME="homework4-ip"         # reserved static external IP
-SERVER_PORT=8080
-
-LOGGER_VM="error-logger-vm"
-LOGGER_MACHINE_TYPE="e2-micro"
-
-STARTUP_TIMEOUT_SECONDS=900           # first boot installs packages; allow 15 min
-# -----------------------------------
-
-# Always run relative to this script's folder, so the file paths below resolve
 cd "$(dirname "$0")"
+source ./config.sh
 
-for f in file-server/startup.sh file-server/file-server.py error-logger/error-logger-startup.sh error-logger/error-logger.py; do
-  [[ -f "$f" ]] || { echo "ERROR: missing $f (run this from homework4/)"; exit 1; }
+need() {
+  command -v "$1" >/dev/null 2>&1 || { echo "ERROR: '$1' not found. $2"; exit 1; }
+}
+need gcloud "Install the Google Cloud CLI."
+need kubectl "Install with: gcloud components install kubectl"
+need gke-gcloud-auth-plugin "Install with: gcloud components install gke-gcloud-auth-plugin"
+
+for f in file-server/Dockerfile file-server/requirements.txt file-server/file-server.py \
+         error-logger/error-logger.py error-logger/error-logger-startup.sh; do
+  [[ -f "$f" ]] || { echo "ERROR: missing $f"; exit 1; }
 done
 
 gcloud config set project "$PROJECT_ID" --quiet >/dev/null 2>&1
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+# Default compute service account: used by the GKE nodes and (in newer projects) by Cloud Build
+NODE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
-vm_exists() {
-  gcloud compute instances describe "$1" --zone="$ZONE" --format="value(name)" >/dev/null 2>&1
-}
+step() { echo; echo "==> $*"; }
 
-# ---------- Handle existing VMs ----------
-for vm in "$SERVER_VM" "$LOGGER_VM"; do
-  if vm_exists "$vm"; then
-    if [[ "${1:-}" == "--replace" ]]; then
-      echo "Deleting existing VM $vm..."
-      gcloud compute instances delete "$vm" --zone="$ZONE" --quiet &
-    else
-      echo "ERROR: VM $vm already exists. Rerun with --replace to delete and recreate it."
-      exit 1
-    fi
-  fi
+# ---------------------------------------------------------------------------
+step "Enabling APIs"
+gcloud services enable container.googleapis.com artifactregistry.googleapis.com \
+  cloudbuild.googleapis.com pubsub.googleapis.com logging.googleapis.com \
+  storage.googleapis.com compute.googleapis.com
+
+# ---------------------------------------------------------------------------
+step "Pub/Sub topic '$TOPIC' and subscription '$SUBSCRIPTION'"
+gcloud pubsub topics describe "$TOPIC" >/dev/null 2>&1 \
+  || gcloud pubsub topics create "$TOPIC"
+gcloud pubsub subscriptions describe "$SUBSCRIPTION" >/dev/null 2>&1 \
+  || gcloud pubsub subscriptions create "$SUBSCRIPTION" --topic="$TOPIC"
+
+# ---------------------------------------------------------------------------
+step "IAM roles (bindings are idempotent)"
+# The web server reads the bucket, publishes forbidden requests and writes logs;
+# the error logger subscribes. Both run as $GSA.
+gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+  --member="serviceAccount:$GSA" --role=roles/storage.objectViewer >/dev/null
+for role in roles/pubsub.publisher roles/pubsub.subscriber roles/logging.logWriter; do
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$GSA" \
+    --role="$role" --condition=None --quiet >/dev/null
 done
-wait   # for any deletions to finish
+# GKE nodes need to write system/container logs and metrics; Cloud Build needs to build.
+for role in roles/container.defaultNodeServiceAccount roles/cloudbuild.builds.builder; do
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$NODE_SA" \
+    --role="$role" --condition=None --quiet >/dev/null
+done
 
-# ---------- Create both VMs in parallel ----------
-echo "Creating $SERVER_VM and $LOGGER_VM..."
+# ---------------------------------------------------------------------------
+# Start the error-logger VM now (in the background) so it boots while the cluster is built
+step "Error-logger VM '$LOGGER_VM' (second app)"
+LOGGER_PID=""
+if gcloud compute instances describe "$LOGGER_VM" --zone="$ZONE" >/dev/null 2>&1; then
+  echo "  $LOGGER_VM already exists - updating its code and restarting it"
+  gcloud compute instances add-metadata "$LOGGER_VM" --zone="$ZONE" \
+    --metadata-from-file=startup-script=error-logger/error-logger-startup.sh,error-logger-py=error-logger/error-logger.py
+  # The startup script runs on every boot, so (re)booting picks up the new code
+  if [[ "$(gcloud compute instances describe "$LOGGER_VM" --zone="$ZONE" --format='value(status)')" == "RUNNING" ]]; then
+    gcloud compute instances reset "$LOGGER_VM" --zone="$ZONE" > /tmp/hw9-logger-vm.log 2>&1 &
+  else
+    gcloud compute instances start "$LOGGER_VM" --zone="$ZONE" > /tmp/hw9-logger-vm.log 2>&1 &
+  fi
+  LOGGER_PID=$!
+else
+  gcloud compute instances create "$LOGGER_VM" \
+    --zone="$ZONE" \
+    --machine-type="$LOGGER_MACHINE_TYPE" \
+    --service-account="$GSA" \
+    --scopes=cloud-platform \
+    --metadata-from-file=startup-script=error-logger/error-logger-startup.sh,error-logger-py=error-logger/error-logger.py \
+    > /tmp/hw9-logger-vm.log 2>&1 &
+  LOGGER_PID=$!
+fi
 
-gcloud compute instances create "$SERVER_VM" \
-  --zone="$ZONE" \
-  --machine-type="$SERVER_MACHINE_TYPE" \
-  --address="$SERVER_IP_NAME" \
-  --service-account="$SERVICE_ACCOUNT" \
-  --scopes=cloud-platform \
-  --metadata-from-file=startup-script=file-server/startup.sh,file-server-py=file-server/file-server.py \
-  > /tmp/deploy-server.log 2>&1 &
-SERVER_PID=$!
+# ---------------------------------------------------------------------------
+step "Artifact Registry repository '$AR_REPO'"
+gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" >/dev/null 2>&1 \
+  || gcloud artifacts repositories create "$AR_REPO" --repository-format=docker \
+       --location="$REGION" --description="Homework 9 images"
+# Let the GKE nodes pull images from the repository
+gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --location="$REGION" \
+  --member="serviceAccount:$NODE_SA" --role=roles/artifactregistry.reader >/dev/null
 
-gcloud compute instances create "$LOGGER_VM" \
-  --zone="$ZONE" \
-  --machine-type="$LOGGER_MACHINE_TYPE" \
-  --service-account="$SERVICE_ACCOUNT" \
-  --scopes=cloud-platform \
-  --metadata-from-file=startup-script=error-logger/error-logger-startup.sh,error-logger-py=error-logger/error-logger.py \
-  > /tmp/deploy-logger.log 2>&1 &
-LOGGER_PID=$!
+# ---------------------------------------------------------------------------
+IMAGE_TAG=$(date +%Y%m%d-%H%M%S)   # new tag each run so a re-run rolls out the new code
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}:${IMAGE_TAG}"
+step "Building container image with Cloud Build: $IMAGE"
+gcloud builds submit file-server --tag "$IMAGE" --region="$REGION"
 
-failed=0
-wait "$SERVER_PID" || { echo "ERROR creating $SERVER_VM:"; cat /tmp/deploy-server.log; failed=1; }
-wait "$LOGGER_PID" || { echo "ERROR creating $LOGGER_VM:"; cat /tmp/deploy-logger.log; failed=1; }
-[[ $failed -eq 0 ]] || exit 1
-echo "Both VMs created. Waiting for their startup scripts to finish (first boot can take several minutes)..."
+# ---------------------------------------------------------------------------
+step "GKE cluster '$CLUSTER'"
+if gcloud container clusters describe "$CLUSTER" --zone="$ZONE" >/dev/null 2>&1; then
+  echo "  cluster already exists"
+else
+  gcloud container clusters create "$CLUSTER" \
+    --zone="$ZONE" \
+    --num-nodes="$NUM_NODES" \
+    --machine-type="$NODE_MACHINE_TYPE" \
+    --disk-size="$NODE_DISK_SIZE_GB" \
+    --workload-pool="${PROJECT_ID}.svc.id.goog" \
+    --logging=SYSTEM,WORKLOAD \
+    --release-channel=regular
+fi
+gcloud container clusters get-credentials "$CLUSTER" --zone="$ZONE"
 
-# ---------- Wait for both startup scripts to finish ----------
-# Reads each VM's serial console, which works even before SSH is available.
-wait_for_startup() {
-  local vm=$1 waited=0
-  while (( waited < STARTUP_TIMEOUT_SECONDS )); do
-    if gcloud compute instances get-serial-port-output "$vm" --zone="$ZONE" 2>/dev/null \
-        | grep -q "Finished running startup scripts"; then
-      echo "  $vm: startup script finished after ~${waited}s"
-      return 0
-    fi
-    sleep 15
-    waited=$((waited + 15))
-  done
-  echo "  $vm: startup script did not finish within ${STARTUP_TIMEOUT_SECONDS}s"
-  return 1
-}
+# ---------------------------------------------------------------------------
+# Identity: pods run as Kubernetes service account $KSA, which Workload Identity
+# maps to the Google service account $GSA (the same one the HW4 VM used).
+step "Workload Identity: Kubernetes SA '$KSA' -> Google SA '$GSA'"
+kubectl create serviceaccount "$KSA" --namespace="$K8S_NAMESPACE" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl annotate serviceaccount "$KSA" --namespace="$K8S_NAMESPACE" --overwrite \
+  "iam.gke.io/gcp-service-account=$GSA"
+gcloud iam service-accounts add-iam-policy-binding "$GSA" \
+  --role=roles/iam.workloadIdentityUser \
+  --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${K8S_NAMESPACE}/${KSA}]" >/dev/null
 
-wait_for_startup "$SERVER_VM" & SERVER_WAIT_PID=$!
-wait_for_startup "$LOGGER_VM" & LOGGER_WAIT_PID=$!
-server_ok=0; logger_ok=0
-wait "$SERVER_WAIT_PID" && server_ok=1
-wait "$LOGGER_WAIT_PID" && logger_ok=1
+# ---------------------------------------------------------------------------
+# `kubectl create deployment` has no flag for the service account, so its pods would
+# run as the "default" service account and get no access to the bucket or Pub/Sub.
+# Instead of writing a YAML file and editing it by hand, we generate the manifest in
+# memory, use sed to insert `serviceAccountName: <KSA>` right above `containers:`
+# (with the same indentation), and pipe the result straight into kubectl apply.
+# The sed expression works with both GNU sed (Linux) and BSD sed (macOS):
+#   h  copy the "      containers:" line to the hold space
+#   s  turn the line into "      serviceAccountName: <KSA>"
+#   G  append a newline and the saved "      containers:" line
+step "Deployment '$DEPLOYMENT' ($REPLICAS replicas)"
+kubectl create deployment "$DEPLOYMENT" \
+    --namespace="$K8S_NAMESPACE" \
+    --image="$IMAGE" \
+    --replicas="$REPLICAS" \
+    --port="$CONTAINER_PORT" \
+    --dry-run=client -o yaml \
+  | sed -e "/^ *containers:\$/{h;s/containers:/serviceAccountName: ${KSA}/;G;}" \
+  | kubectl apply -f -
 
-# ---------- Check that the server answers HTTP ----------
-SERVER_IP=$(gcloud compute instances describe "$SERVER_VM" --zone="$ZONE" \
-  --format="get(networkInterfaces[0].accessConfigs[0].natIP)")
+kubectl rollout status deployment/"$DEPLOYMENT" --namespace="$K8S_NAMESPACE" --timeout=300s
+echo "  pods run as: $(kubectl get deployment "$DEPLOYMENT" --namespace="$K8S_NAMESPACE" \
+  -o jsonpath='{.spec.template.spec.serviceAccountName}')"
+
+# ---------------------------------------------------------------------------
+step "LoadBalancer service '$DEPLOYMENT' (port $SERVICE_PORT -> $CONTAINER_PORT)"
+kubectl get service "$DEPLOYMENT" --namespace="$K8S_NAMESPACE" >/dev/null 2>&1 \
+  || kubectl expose deployment "$DEPLOYMENT" --namespace="$K8S_NAMESPACE" \
+       --type=LoadBalancer --port="$SERVICE_PORT" --target-port="$CONTAINER_PORT"
+
+echo "  waiting for an external IP (usually 1-2 minutes)..."
+EXTERNAL_IP=""
+for _ in {1..60}; do
+  EXTERNAL_IP=$(kubectl get service "$DEPLOYMENT" --namespace="$K8S_NAMESPACE" \
+    -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+  [[ -n "$EXTERNAL_IP" ]] && break
+  sleep 5
+done
+[[ -n "$EXTERNAL_IP" ]] || { echo "ERROR: service did not get an external IP"; exit 1; }
 
 http_ok=0
-if (( server_ok )); then
-  for _ in {1..12}; do
-    # Any HTTP status (even 404) means the server process is up and answering
-    if curl -s -o /dev/null --max-time 5 "http://${SERVER_IP}:${SERVER_PORT}/"; then
-      http_ok=1; break
+for _ in {1..24}; do
+  # Any HTTP status (even 404) means a pod is answering through the load balancer
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${EXTERNAL_IP}:${SERVICE_PORT}/" || true)
+  if [[ "$code" != "000" ]]; then http_ok=1; break; fi
+  sleep 5
+done
+
+# ---------------------------------------------------------------------------
+step "Waiting for the error-logger VM"
+logger_ok=0
+if [[ -n "$LOGGER_PID" ]] && wait "$LOGGER_PID"; then
+  for _ in {1..60}; do   # first boot installs packages; allow ~15 min
+    if gcloud compute instances get-serial-port-output "$LOGGER_VM" --zone="$ZONE" 2>/dev/null \
+        | grep -q "Finished running startup scripts"; then
+      logger_ok=1; break
     fi
-    sleep 5
+    sleep 15
   done
+else
+  echo "  could not create/restart $LOGGER_VM:"; cat /tmp/hw9-logger-vm.log 2>/dev/null || true
 fi
 
-# ---------- Summary ----------
+# ---------------------------------------------------------------------------
 echo
-echo "========== Deployment summary =========="
+echo "================= Deployment summary ================="
+echo "Image:        $IMAGE"
+kubectl get deployment,pods,service --namespace="$K8S_NAMESPACE" -o wide
+echo
 if (( http_ok )); then
-  echo "File server:  RUNNING at http://${SERVER_IP}:${SERVER_PORT}"
+  echo "Web server:   RUNNING at http://${EXTERNAL_IP}:${SERVICE_PORT}"
 else
-  echo "File server:  NOT RESPONDING at http://${SERVER_IP}:${SERVER_PORT}"
-  echo "  Debug: gcloud compute ssh $SERVER_VM --zone=$ZONE --command='sudo tail -30 /var/log/file-server.log'"
+  echo "Web server:   NOT RESPONDING at http://${EXTERNAL_IP}:${SERVICE_PORT}"
+  echo "  Debug: kubectl logs deployment/$DEPLOYMENT --tail=50"
 fi
 if (( logger_ok )); then
-  echo "Error logger: startup finished on $LOGGER_VM"
-  echo "  Watch it:  gcloud compute ssh $LOGGER_VM --zone=$ZONE --command='sudo tail -f /var/log/error-logger.log'"
+  echo "Error logger: running on $LOGGER_VM"
 else
   echo "Error logger: startup did NOT finish on $LOGGER_VM"
   echo "  Debug: gcloud compute ssh $LOGGER_VM --zone=$ZONE --command='sudo journalctl -u google-startup-scripts.service --no-pager | tail -40'"
 fi
-echo "========================================"
+echo "  Watch it:   gcloud compute ssh $LOGGER_VM --zone=$ZONE --command='sudo tail -f /var/log/error-logger.log'"
+echo
+echo "Next:  ./curl-demo.sh      (404 / 501 / 403 demo with curl)"
+echo "       ./client-vm.sh 300  (run the provided HTTP client on a VM)"
+echo "======================================================="
 
 (( http_ok && logger_ok ))

@@ -17,8 +17,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY file-server.py .
 
-# Don't run as root inside the container
-RUN useradd --create-home --uid 10001 appuser
+# Don't run as root inside the container. COPY keeps the files' permissions from
+# the build machine, so if file-server.py is mode 600 there, appuser could not read
+# it and Python exits with code 2 ("can't open file"). Make it world-readable.
+RUN useradd --create-home --uid 10001 appuser \
+ && chmod 755 /app \
+ && chmod 644 /app/file-server.py
 USER appuser
 
 EXPOSE 8080

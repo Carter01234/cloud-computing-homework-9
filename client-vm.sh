@@ -5,7 +5,8 @@
 #
 # Usage: ./client-vm.sh [NUM_REQUESTS] [extra client args...]
 #   ./client-vm.sh 300
-#   ./client-vm.sh 300 --verbose
+#   ./client-vm.sh 300 --random 42
+# The client prints nothing unless --verbose is given, so it is always passed.
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -40,10 +41,15 @@ gcloud compute scp "$CLIENT_BIN" "$CLIENT_VM":~/linux-http-client --zone="$ZONE"
 gcloud compute ssh "$CLIENT_VM" --zone="$ZONE" --quiet --command="chmod +x ~/linux-http-client"
 
 mkdir -p results
-CMD="./linux-http-client --domain $IP --port $SERVICE_PORT --num_requests $NUM_REQUESTS -i 9999 --bucket none --webdir none $*"
+CMD="./linux-http-client --domain $IP --port $SERVICE_PORT --num_requests $NUM_REQUESTS -i 9999 --bucket none --webdir none --verbose $* 2>&1"
 echo "==> Running on $CLIENT_VM: $CMD"
-gcloud compute ssh "$CLIENT_VM" --zone="$ZONE" --quiet --command="$CMD" | tee results/client-run.txt
+gcloud compute ssh "$CLIENT_VM" --zone="$ZONE" --quiet --command="$CMD" > results/client-run.txt
 
+# Summary: each response's status line looks like "200 OK" / "404 Not Found"
 echo
-echo "Output saved to results/client-run.txt"
+echo "==> Requests sent: $(grep -c '^Requesting ' results/client-run.txt || true)"
+echo "==> Responses by status:"
+grep -E '^[0-9]{3} [A-Z]' results/client-run.txt | sort | uniq -c | sort -rn || true
+echo
+echo "Full output (every request and response) saved to results/client-run.txt"
 echo "Delete the VM when done: gcloud compute instances delete $CLIENT_VM --zone=$ZONE --quiet"
